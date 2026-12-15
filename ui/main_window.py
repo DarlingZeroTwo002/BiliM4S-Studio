@@ -18,8 +18,15 @@ from PySide6.QtWidgets import (
 )
 
 from core.converter import ConversionManager
-from core.parser import MergeTask, TaskStatus, parse_input_paths
+from core.parser import (
+    MergeTask,
+    ScanCanceled,
+    ScanContext,
+    TaskStatus,
+    parse_input_paths,
+)
 from core.utils import get_default_output_dir
+from ui.player_dialog import PlayerDialog
 from ui.widgets import DropZoneWidget, TaskCardWidget
 
 _APP_QSS = """
@@ -210,6 +217,25 @@ QLabel#StatusBadge[status="failed"], QLabel#StatusBadge[status="canceled"] {
     border: 1px solid rgba(239, 68, 68, 0.4);
 }
 
+QPushButton#CardPlayBtn {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #FB7299, stop:1 #38BDF8);
+    color: #FFFFFF;
+    border: none;
+    border-radius: 8px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QPushButton#CardPlayBtn:hover {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #FF85A8, stop:1 #56CCF2);
+}
+
+QPushButton#CardPlayBtn:disabled {
+    background: rgba(51, 65, 85, 0.75);
+    color: #94A3B8;
+}
+
 QPushButton#CardActionBtn {
     background-color: rgba(15, 23, 42, 0.65);
     color: #CBD5E1;
@@ -247,14 +273,27 @@ class ScanThread(QThread):
     """Background thread for scanning and probing dropped/selected .m4s inputs."""
 
     parsed = Signal(list)
+    failed = Signal(str)
 
     def __init__(self, paths: List[str], parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.paths = paths
+        self.paths = list(paths)
+        self.context = ScanContext()
+
+    def cancel(self) -> None:
+        """Request cancellation and terminate any in-flight ffmpeg probe."""
+        self.context.cancel()
 
     def run(self) -> None:
-        tasks = parse_input_paths(self.paths)
-        self.parsed.emit(tasks)
+        try:
+            tasks = parse_input_paths(self.paths, self.context)
+            if not self.context.is_canceled():
+                self.parsed.emit(tasks)
+        except ScanCanceled:
+            pass
+        except Exception as exc:  # noqa: BLE001 - surfaced to the UI as a message
+            if not self.context.is_canceled():
+                self.failed.emit(str(exc))
 
 
 class MainWindow(QMainWindow):
@@ -268,12 +307,15 @@ class MainWindow(QMainWindow):
         self.tasks: Dict[str, MergeTask] = {}
         self.cards: Dict[str, TaskCardWidget] = {}
         self._scan_thread: Optional[ScanThread] = None
+        self._active_players: List[PlayerDialog] = []
+        self._closing = False
 
         self.conversion_manager = ConversionManager(self)
         self.conversion_manager.task_started.connect(self._on_task_started)
         self.conversion_manager.task_progress.connect(self._on_task_progress)
         self.conversion_manager.task_finished.connect(self._on_task_finished)
         self.conversion_manager.task_canceled.connect(self._on_task_canceled)
+        self.conversion_manager.preview_ready.connect(self._on_preview_ready)
 
         self._init_ui()
         self.setStyleSheet(_APP_QSS)
@@ -412,7 +454,11 @@ class MainWindow(QMainWindow):
             self.output_label.setToolTip(self.output_dir)
 
     def _open_output_dir(self) -> None:
-        os.makedirs(self.output_dir, exist_ok=True)
+        try:
+            os.makedirs(self.output_dir, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self, "无法打开输出目录", f"创建输出目录失败：{exc}")
+            return
         QDesktopServices.openUrl(QUrl.fromLocalFile(self.output_dir))
 
     def _handle_input_paths(self, paths: List[str]) -> None:
@@ -421,12 +467,27 @@ class MainWindow(QMainWindow):
             return
 
         self.drop_zone.set_busy_text(True)
-        self._scan_thread = ScanThread(paths, self)
-        self._scan_thread.parsed.connect(self._on_paths_parsed)
-        self._scan_thread.finished.connect(lambda: self.drop_zone.set_busy_text(False))
-        self._scan_thread.start()
+        thread = ScanThread(paths, self)
+        self._scan_thread = thread
+        thread.parsed.connect(self._on_paths_parsed)
+        thread.failed.connect(self._on_scan_failed)
+        thread.finished.connect(lambda t=thread: self._on_scan_finished(t))
+        thread.start()
+
+    def _on_scan_finished(self, thread: ScanThread) -> None:
+        if self._scan_thread is thread:
+            self._scan_thread = None
+            self.drop_zone.set_busy_text(False)
+        thread.deleteLater()
+
+    def _on_scan_failed(self, message: str) -> None:
+        if self._closing:
+            return
+        QMessageBox.warning(self, "扫描失败", f"解析输入文件时发生错误：{message}")
 
     def _on_paths_parsed(self, new_tasks: List[MergeTask]) -> None:
+        if self._closing:
+            return
         if not new_tasks:
             QMessageBox.information(self, "未检测到有效文件", "所选路径中未找到任何 .m4s 缓存文件。")
             return
@@ -439,6 +500,7 @@ class MainWindow(QMainWindow):
             existing_keys.add(task.group_key)
             self.tasks[task.task_id] = task
             card = TaskCardWidget(task)
+            card.play_requested.connect(self._play_task)
             card.cancel_requested.connect(self._cancel_task)
             card.remove_requested.connect(self._remove_task)
             self.cards[task.task_id] = card
@@ -449,6 +511,43 @@ class MainWindow(QMainWindow):
             self.empty_label.hide()
         self._update_stats()
 
+    def _play_task(self, task_id: str) -> None:
+        task = self.tasks.get(task_id)
+        card = self.cards.get(task_id)
+        if not task or not task.video_file or not task.audio_file:
+            return
+
+        cached_path = self.conversion_manager.prepare_preview(task)
+        if cached_path:
+            self._open_player(task.title, cached_path)
+        elif card:
+            card.set_buffering(True)
+
+    def _on_preview_ready(self, task_id: str, success: bool, payload: str) -> None:
+        if self._closing:
+            return
+        card = self.cards.get(task_id)
+        if card:
+            card.set_buffering(False)
+        task = self.tasks.get(task_id)
+        if not task:
+            return
+        if success:
+            self._open_player(task.title, payload)
+        else:
+            QMessageBox.warning(self, "预览失败", payload)
+
+    def _open_player(self, title: str, media_path: str) -> None:
+        dialog = PlayerDialog(title, media_path, self)
+        self._active_players.append(dialog)
+        dialog.destroyed.connect(
+            lambda _obj=None, d=dialog: self._active_players.remove(d)
+            if d in self._active_players else None
+        )
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
     def _cancel_task(self, task_id: str) -> None:
         self.conversion_manager.cancel_task(task_id)
 
@@ -456,6 +555,7 @@ class MainWindow(QMainWindow):
         task = self.tasks.get(task_id)
         if not task or task.status in (TaskStatus.RUNNING, TaskStatus.QUEUED):
             return
+        self.conversion_manager.cancel_preview(task)
         self.tasks.pop(task_id, None)
         card = self.cards.pop(task_id, None)
         if card:
@@ -489,11 +589,18 @@ class MainWindow(QMainWindow):
             card = self.cards.get(task.task_id)
             if card:
                 card.refresh_state()
-            self.conversion_manager.start_task(task, self.output_dir)
+            if not self.conversion_manager.start_task(task, self.output_dir):
+                # The task is already active (or the app is shutting down).
+                task.status = TaskStatus.READY
+                task.status_message = "就绪"
+                if card:
+                    card.refresh_state()
 
         self._update_stats()
 
     def _on_task_started(self, task_id: str) -> None:
+        if self._closing:
+            return
         task = self.tasks.get(task_id)
         if not task:
             return
@@ -505,6 +612,8 @@ class MainWindow(QMainWindow):
         self._update_stats()
 
     def _on_task_progress(self, task_id: str, percent: float, message: str) -> None:
+        if self._closing:
+            return
         task = self.tasks.get(task_id)
         if not task or task.status != TaskStatus.RUNNING:
             return
@@ -515,6 +624,8 @@ class MainWindow(QMainWindow):
             card.refresh_state()
 
     def _on_task_finished(self, task_id: str, success: bool, message: str, output_path: str) -> None:
+        if self._closing:
+            return
         task = self.tasks.get(task_id)
         if not task:
             return
@@ -529,6 +640,8 @@ class MainWindow(QMainWindow):
         self._update_stats()
 
     def _on_task_canceled(self, task_id: str) -> None:
+        if self._closing:
+            return
         task = self.tasks.get(task_id)
         if not task:
             return
@@ -548,7 +661,27 @@ class MainWindow(QMainWindow):
         self.btn_export_all.setEnabled(ready > 0)
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self._scan_thread and self._scan_thread.isRunning():
-            self._scan_thread.wait(1000)
+        # Ignore late-arriving scan/preview/task signals once closing begins.
+        self._closing = True
+        for player in list(self._active_players):
+            player.close()
+        self._active_players.clear()
+
+        thread = self._scan_thread
+        if thread is not None and thread.isRunning():
+            # Cancel the scan and wait for it to exit before the window (and its
+            # child QThread) is destroyed; otherwise Qt aborts the process with
+            # "QThread: Destroyed while thread is still running".
+            thread.cancel()
+            if not thread.wait(5000):
+                self._closing = False
+                event.ignore()
+                QMessageBox.warning(
+                    self,
+                    "正在结束扫描",
+                    "扫描任务仍在结束中，请稍后再次尝试关闭窗口。",
+                )
+                return
+            self._scan_thread = None
         self.conversion_manager.shutdown()
         event.accept()

@@ -2,7 +2,7 @@ import os
 from typing import List, Optional
 
 from PySide6.QtCore import QByteArray, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QMouseEvent, QPainter, QPainterPath, QPixmap
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QMouseEvent, QPainter, QPainterPath, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QFrame,
@@ -146,12 +146,14 @@ class DropZoneWidget(QFrame):
 class TaskCardWidget(QFrame):
     """Horizontal translucent card representing one Bilibili cache merge task."""
 
+    play_requested = Signal(str)
     cancel_requested = Signal(str)
     remove_requested = Signal(str)
 
     def __init__(self, task: MergeTask, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.task = task
+        self._buffering = False
         self.setObjectName("TaskCard")
         self.setFixedHeight(98)
 
@@ -190,7 +192,7 @@ class TaskCardWidget(QFrame):
 
         root.addLayout(mid, stretch=1)
 
-        # Right status badge + action button
+        # Right status badge + play/action buttons
         right = QVBoxLayout()
         right.setSpacing(8)
         right.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -198,16 +200,28 @@ class TaskCardWidget(QFrame):
         self.badge_label = QLabel()
         self.badge_label.setObjectName("StatusBadge")
         self.badge_label.setAlignment(Qt.AlignCenter)
-        self.badge_label.setMinimumWidth(88)
+        self.badge_label.setMinimumWidth(160)
         right.addWidget(self.badge_label)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        btn_row.setContentsMargins(0, 0, 0, 0)
+
+        self.play_btn = QPushButton("▶ 播放")
+        self.play_btn.setObjectName("CardPlayBtn")
+        self.play_btn.setCursor(Qt.PointingHandCursor)
+        self.play_btn.setFixedWidth(78)
+        self.play_btn.clicked.connect(self._on_play_clicked)
+        btn_row.addWidget(self.play_btn)
 
         self.action_btn = QPushButton("移除")
         self.action_btn.setObjectName("CardActionBtn")
         self.action_btn.setCursor(Qt.PointingHandCursor)
-        self.action_btn.setFixedWidth(88)
+        self.action_btn.setFixedWidth(76)
         self.action_btn.clicked.connect(self._on_action_clicked)
-        right.addWidget(self.action_btn)
+        btn_row.addWidget(self.action_btn)
 
+        right.addLayout(btn_row)
         root.addLayout(right)
         self.refresh_state()
 
@@ -231,6 +245,29 @@ class TaskCardWidget(QFrame):
             parts.append(format_size(total_size))
         return "  ·  ".join(parts) if parts else self.task.status_message
 
+    def _can_play(self) -> bool:
+        return bool(self.task.video_file and self.task.audio_file)
+
+    def _on_play_clicked(self) -> None:
+        if self._can_play() and not self._buffering:
+            self.play_requested.emit(self.task.task_id)
+
+    def set_buffering(self, buffering: bool) -> None:
+        self._buffering = buffering
+        if buffering:
+            self.play_btn.setText("缓冲中...")
+            self.play_btn.setEnabled(False)
+        else:
+            self.play_btn.setText("▶ 播放")
+            self.play_btn.setEnabled(self._can_play())
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.LeftButton and self._can_play():
+            self._on_play_clicked()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
     def _on_action_clicked(self) -> None:
         if self.task.status in (TaskStatus.RUNNING, TaskStatus.QUEUED):
             self.cancel_requested.emit(self.task.task_id)
@@ -240,6 +277,10 @@ class TaskCardWidget(QFrame):
     def refresh_state(self) -> None:
         status = self.task.status
         self.progress_bar.setValue(int(round(self.task.progress)))
+        can_play = self._can_play()
+        self.play_btn.setVisible(can_play)
+        if not self._buffering:
+            self.play_btn.setEnabled(can_play)
 
         badge_text = self.task.status_message
         if status == TaskStatus.READY:

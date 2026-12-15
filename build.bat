@@ -13,7 +13,7 @@ if errorlevel 1 (
 )
 
 echo [INFO] Using Python: %PY_EXE%
-"%PY_EXE%" -m PyInstaller --noconsole --onefile --name "BiliM4S_Studio" --collect-all imageio_ffmpeg main.py
+"%PY_EXE%" -m PyInstaller --noconfirm "BiliM4S_Studio.spec"
 
 if errorlevel 1 (
     echo.

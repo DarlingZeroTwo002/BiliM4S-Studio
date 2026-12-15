@@ -2,6 +2,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -17,6 +18,9 @@ _ILLEGAL_CHARS_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]')
 
 # Creation flag to suppress console window on Windows
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+# Serializes output-name reservation inside one process; O_EXCL handles cross-process races.
+_OUTPUT_PATH_LOCK = threading.Lock()
 
 
 def get_ffmpeg_exe() -> str:
@@ -37,9 +41,24 @@ def get_ffmpeg_exe() -> str:
 
 
 def get_default_output_dir() -> str:
-    """Return the default output directory: <Desktop>/BiliOutput."""
-    desktop = Path.home() / "Desktop"
-    return str(desktop / "BiliOutput")
+    """Return the default output directory: <Desktop>/BiliOutput.
+
+    Uses the Windows known-folder / Qt desktop location so OneDrive- or
+    policy-redirected desktops are respected instead of assuming ~/Desktop.
+    """
+    desktop = ""
+    try:
+        from PySide6.QtCore import QStandardPaths
+        desktop = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.DesktopLocation
+        ) or ""
+    except Exception:
+        desktop = ""
+
+    if not desktop:
+        desktop = str(Path.home() / "Desktop")
+
+    return os.path.join(desktop, "BiliOutput")
 
 
 def sanitize_filename(name: str, max_length: int = 120, fallback: str = "bilibili_video") -> str:
@@ -76,22 +95,85 @@ def sanitize_filename(name: str, max_length: int = 120, fallback: str = "bilibil
     return cleaned
 
 
-def get_unique_output_path(output_dir: str, stem: str, ext: str = ".mp4") -> str:
+def _try_reserve_path(path: str) -> bool:
+    """Atomically create an empty placeholder; return False if the path already exists."""
+    if os.path.isdir(path):
+        return False
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    except OSError:
+        # Windows raises PermissionError (EACCES) when the candidate is an
+        # existing directory; skip it and let the caller try the next suffix.
+        if os.path.isdir(path):
+            return False
+        raise
+    else:
+        os.close(fd)
+        return True
+
+
+def reserve_unique_output_path(output_dir: str, stem: str, ext: str = ".mp4") -> str:
     """
-    Generate a non-conflicting output file path in output_dir.
-    If <stem><ext> exists, append ' (1)', ' (2)', etc. Never overwrite silently.
+    Atomically reserve a non-conflicting output path in output_dir.
+
+    The returned path is created as an empty placeholder, so concurrent workers
+    and even separate processes cannot pick the same name. Callers are expected
+    to replace the placeholder with the finished file (os.replace) or delete it
+    on failure. If <stem><ext> exists, appends ' (1)', ' (2)', etc.
     """
     safe_stem = sanitize_filename(stem)
-    candidate = os.path.join(output_dir, f"{safe_stem}{ext}")
-    if not os.path.exists(candidate):
-        return candidate
-
-    index = 1
-    while True:
-        candidate = os.path.join(output_dir, f"{safe_stem} ({index}){ext}")
-        if not os.path.exists(candidate):
+    with _OUTPUT_PATH_LOCK:
+        candidate = os.path.join(output_dir, f"{safe_stem}{ext}")
+        if _try_reserve_path(candidate):
             return candidate
-        index += 1
+
+        index = 1
+        while True:
+            candidate = os.path.join(output_dir, f"{safe_stem} ({index}){ext}")
+            if _try_reserve_path(candidate):
+                return candidate
+            index += 1
+
+
+def remove_file(path: Optional[str]) -> None:
+    """Best-effort removal of a single file."""
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def terminate_process(proc: subprocess.Popen, timeout: float = 1.5) -> None:
+    """Terminate a subprocess, escalating to kill if it does not exit in time."""
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    pass
+    except Exception:
+        pass
+
+
+def build_subfile_url(path: str, offset: int, size: int) -> str:
+    """
+    Build an FFmpeg subfile protocol URL that skips the first `offset` bytes.
+
+    FFmpeg's subfile option syntax requires two commas before the filename
+    separator, e.g. `subfile,,start,9,end,14432,,:C:/video.m4s`. Omitting one
+    comma makes FFmpeg fail with "Error parsing options string".
+    """
+    normalized = os.path.abspath(path).replace("\\", "/")
+    end = max(0, int(size))
+    return f"subfile,,start,{int(offset)},end,{end},,:{normalized}"
 
 
 def format_duration(seconds: Optional[float]) -> str:
