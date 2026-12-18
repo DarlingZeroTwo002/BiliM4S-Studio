@@ -149,6 +149,7 @@ class TaskCardWidget(QFrame):
     play_requested = Signal(str)
     cancel_requested = Signal(str)
     remove_requested = Signal(str)
+    card_clicked = Signal(str)
 
     def __init__(self, task: MergeTask, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -260,6 +261,11 @@ class TaskCardWidget(QFrame):
         else:
             self.play_btn.setText("▶ 播放")
             self.play_btn.setEnabled(self._can_play())
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.LeftButton:
+            self.card_clicked.emit(self.task.task_id)
+        super().mousePressEvent(event)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.LeftButton and self._can_play():

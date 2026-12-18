@@ -6,15 +6,21 @@ import tempfile
 import threading
 import uuid
 from collections import deque
+from dataclasses import dataclass
+from enum import Enum
 from typing import Callable, Dict, List, Optional
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
 
-from core.parser import MergeTask, StreamFileInfo
+from core.parser import MergeTask, StreamFileInfo, probe_m4s_stream
 from core.utils import (
     CREATE_NO_WINDOW,
     build_subfile_url,
+    format_time_filename,
+    format_time_ms,
+    get_audio_copy_extension,
     get_ffmpeg_exe,
+    is_mp4_compatible_audio_codec,
     remove_file,
     reserve_unique_output_path,
     terminate_process as _terminate_process,
@@ -110,10 +116,43 @@ class PreviewSignals(QObject):
     ready = Signal(str, bool, str)  # task_id, success, path_or_error
 
 
-def _mux_streams_lossless(
+class ClipMode(str, Enum):
+    VIDEO_ONLY = "video_only"
+    AUDIO_ONLY = "audio_only"
+    BOTH = "both"
+
+
+class ClipPrecision(str, Enum):
+    FAST_LOSSLESS = "lossless"
+    FRAME_ACCURATE = "accurate"
+
+
+class AudioExportFormat(str, Enum):
+    COPY = "copy"
+    MP3 = "mp3"
+    WAV = "wav"
+
+
+@dataclass
+class ClipSpec:
+    mode: ClipMode
+    start_sec: float
+    end_sec: float
+    precision: ClipPrecision = ClipPrecision.FAST_LOSSLESS
+    audio_format: AudioExportFormat = AudioExportFormat.COPY
+    fade_enabled: bool = False
+    fade_sec: float = 0.5
+    video_output_dir: str = ""
+    audio_output_dir: str = ""
+    preserve_metadata: bool = True
+    write_credit_file: bool = False
+
+
+def _execute_ffmpeg_with_fallback(
+    *,
     ffmpeg_exe: str,
-    video: StreamFileInfo,
-    audio: StreamFileInfo,
+    streams: List[StreamFileInfo],
+    build_cmd: Callable[[List[str], bool], List[str]],
     output_path: str,
     duration_sec: Optional[float],
     process_key: str,
@@ -121,12 +160,13 @@ def _mux_streams_lossless(
     is_canceled_fn: Callable[[], bool],
     register_temp_fn: Callable[[str], None],
     on_progress: Optional[Callable[[float, str], None]] = None,
+    start_message: str = "正在无损混流...",
+    progress_prefix: str = "混流中",
 ) -> tuple[int, str]:
     """
-    Shared lossless muxing pipeline:
-    1. Try FFmpeg subfile protocol (zero temp files).
-    2. Only if the subfile protocol itself fails, fall back to 4MB chunked
-       streaming de-obfuscation -> temp files -> -c copy.
+    Shared FFmpeg runner:
+    1. Build subfile URLs via build_subfile_url and run FFmpeg with stderr->stdout single-stream reader.
+    2. Only if _should_fallback_to_temp(err) is True, stream-deobfuscate in 4MB chunks and retry.
     """
 
     def stream_deobfuscate(stream_info: StreamFileInfo) -> str:
@@ -148,26 +188,11 @@ def _mux_streams_lossless(
                 dst.write(chunk)
         return tmp_path
 
-    def run_ffmpeg(video_input: str, audio_input: str, use_subfile: bool) -> tuple[int, str]:
+    def run_ffmpeg(inputs: List[str], use_subfile: bool) -> tuple[int, str]:
         if is_canceled_fn():
             return -1, "任务已取消"
 
-        cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error"]
-        if use_subfile:
-            cmd.extend(["-f", "mp4", "-i", video_input, "-f", "mp4", "-i", audio_input])
-        else:
-            cmd.extend(["-i", video_input, "-i", audio_input])
-
-        cmd.extend([
-            "-c", "copy",
-            "-movflags", "+faststart",
-            "-progress", "pipe:1",
-            "-nostats",
-            output_path,
-        ])
-
-        # Merge stderr into stdout so a single reader drains both streams; the
-        # previous stdout-then-stderr order could deadlock on error-heavy input.
+        cmd = build_cmd(inputs, use_subfile)
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
@@ -192,8 +217,6 @@ def _mux_streams_lossless(
                         if not cancel_requested:
                             cancel_requested = True
                             manager.terminate_process(proc)
-                        # Keep draining until EOF so the terminated child can
-                        # never block on a full stdout pipe.
                         continue
                     line = raw_line.strip()
                     if not line:
@@ -213,7 +236,7 @@ def _mux_streams_lossless(
                             pct = min(99.0, max(0.0, (out_us / duration_us) * 100.0))
                             if pct - last_percent >= 0.5:
                                 last_percent = pct
-                                on_progress(pct, f"混流中 {pct:.0f}%")
+                                on_progress(pct, f"{progress_prefix} {pct:.0f}%")
                         elif on_progress and key == "progress" and val == "end":
                             if not is_canceled_fn():
                                 on_progress(100.0, "即将完成...")
@@ -234,36 +257,284 @@ def _mux_streams_lossless(
     if is_canceled_fn():
         return -1, "任务已取消"
 
-    for stream in (video, audio):
+    for stream in streams:
         if not os.path.isfile(stream.path):
             return -1, f"源文件不存在：{stream.path}"
 
-    sub_v = build_subfile_url(video.path, video.offset, video.size)
-    sub_a = build_subfile_url(audio.path, audio.offset, audio.size)
+    sub_inputs = [build_subfile_url(s.path, s.offset, s.size) for s in streams]
 
     if on_progress:
-        on_progress(0.0, "正在无损混流...")
-    rc, err = run_ffmpeg(sub_v, sub_a, use_subfile=True)
+        on_progress(0.0, start_message)
+    rc, err = run_ffmpeg(sub_inputs, use_subfile=True)
 
     if is_canceled_fn():
         return rc, err
 
     if rc != 0 and _should_fallback_to_temp(err):
-        # Source files may have disappeared between the check above and now.
-        if not (os.path.isfile(video.path) and os.path.isfile(audio.path)):
+        if not all(os.path.isfile(s.path) for s in streams):
             return rc, err
         remove_file(output_path)
         if on_progress:
             on_progress(5.0, "回退至分块流式去头...")
-        tmp_v = stream_deobfuscate(video)
-        tmp_a = stream_deobfuscate(audio)
+        tmp_inputs = [stream_deobfuscate(s) for s in streams]
         if is_canceled_fn():
             return rc, err
         if on_progress:
-            on_progress(15.0, "正在无损混流...")
-        rc, err = run_ffmpeg(tmp_v, tmp_a, use_subfile=False)
+            on_progress(15.0, start_message)
+        rc, err = run_ffmpeg(tmp_inputs, use_subfile=False)
 
     return rc, err
+
+
+def _mux_streams_lossless(
+    ffmpeg_exe: str,
+    video: StreamFileInfo,
+    audio: StreamFileInfo,
+    output_path: str,
+    duration_sec: Optional[float],
+    process_key: str,
+    manager: "ConversionManager",
+    is_canceled_fn: Callable[[], bool],
+    register_temp_fn: Callable[[str], None],
+    on_progress: Optional[Callable[[float, str], None]] = None,
+) -> tuple[int, str]:
+    """
+    Shared lossless muxing pipeline:
+    1. Try FFmpeg subfile protocol (zero temp files).
+    2. Only if the subfile protocol itself fails, fall back to 4MB chunked
+       streaming de-obfuscation -> temp files -> -c copy.
+    """
+
+    def build_cmd(inputs: List[str], use_subfile: bool) -> List[str]:
+        cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error"]
+        for inp in inputs:
+            if use_subfile:
+                cmd.extend(["-f", "mp4"])
+            cmd.extend(["-i", inp])
+        cmd.extend([
+            "-c", "copy",
+            "-movflags", "+faststart",
+            "-progress", "pipe:1",
+            "-nostats",
+            output_path,
+        ])
+        return cmd
+
+    return _execute_ffmpeg_with_fallback(
+        ffmpeg_exe=ffmpeg_exe,
+        streams=[video, audio],
+        build_cmd=build_cmd,
+        output_path=output_path,
+        duration_sec=duration_sec,
+        process_key=process_key,
+        manager=manager,
+        is_canceled_fn=is_canceled_fn,
+        register_temp_fn=register_temp_fn,
+        on_progress=on_progress,
+        start_message="正在无损混流...",
+        progress_prefix="混流中",
+    )
+
+
+def _resolve_clip_plan(
+    task: MergeTask,
+    spec: ClipSpec,
+    ffmpeg_exe: str,
+) -> tuple[List[StreamFileInfo], str, str, bool, str]:
+    """
+    Resolve (streams, target_dir, output_ext, audio_reencoded, notice) for a ClipSpec.
+    Ensures audio codec_name is probed if missing so extension and MP4 compatibility are accurate.
+    """
+    if not task.video_file or not task.audio_file:
+        raise ValueError("缺少有效音视频流信息")
+
+    audio = task.audio_file
+    video = task.video_file
+
+    if spec.mode in (ClipMode.AUDIO_ONLY, ClipMode.BOTH) and not audio.codec_name:
+        if os.path.isfile(audio.path):
+            probed = probe_m4s_stream(ffmpeg_exe, audio.path, audio.offset)
+            if probed.codec_name:
+                audio.codec_name = probed.codec_name
+                audio.stream_desc = probed.stream_desc or audio.stream_desc
+
+    codec = audio.codec_name or audio.stream_desc
+
+    if spec.mode == ClipMode.VIDEO_ONLY:
+        return [video], spec.video_output_dir, ".mp4", False, ""
+
+    if spec.mode == ClipMode.AUDIO_ONLY:
+        if spec.audio_format == AudioExportFormat.MP3:
+            return [audio], spec.audio_output_dir, ".mp3", True, ""
+        if spec.audio_format == AudioExportFormat.WAV:
+            return [audio], spec.audio_output_dir, ".wav", True, ""
+        ext = get_audio_copy_extension(codec)
+        return [audio], spec.audio_output_dir, ext, False, ""
+
+    # ClipMode.BOTH
+    if spec.precision == ClipPrecision.FRAME_ACCURATE:
+        return [video, audio], spec.video_output_dir, ".mp4", True, ""
+
+    if is_mp4_compatible_audio_codec(codec):
+        return [video, audio], spec.video_output_dir, ".mp4", False, ""
+
+    return (
+        [video, audio],
+        spec.video_output_dir,
+        ".mp4",
+        True,
+        f"检测到音频编码 ({codec or 'unknown'}) 在 MP4 容器中兼容性较差，音频轨已自动回退转码为 AAC 192k",
+    )
+
+
+def _build_metadata_args(task: MergeTask, spec: ClipSpec, output_ext: str) -> List[str]:
+    """Build FFmpeg -metadata args; skip containers like WAV that reject MP4-style tags."""
+    if not spec.preserve_metadata or output_ext.lower() == ".wav":
+        return []
+
+    meta = task.source_metadata
+    title = (meta.raw_title if meta and meta.raw_title else task.title) or ""
+    uploader = meta.uploader if meta else ""
+    bvid = meta.bvid if meta else ""
+    aid = meta.aid if meta else ""
+
+    args: List[str] = []
+    if title:
+        args.extend(["-metadata", f"title={title}"])
+    if uploader:
+        args.extend(["-metadata", f"artist={uploader}"])
+
+    comment_parts: List[str] = []
+    if bvid:
+        comment_parts.append(f"BV: {bvid}")
+    elif aid:
+        comment_parts.append(f"AV: {aid}")
+    comment_parts.append(
+        f"区间: {format_time_ms(spec.start_sec)} - {format_time_ms(spec.end_sec)}"
+    )
+    comment_parts.append("来源: B站本地缓存个人整理（仅供学习备份，版权归原作者所有）")
+    args.extend(["-metadata", f"comment={' | '.join(comment_parts)}"])
+    return args
+
+
+def _write_credit_sidecar(final_path: str, task: MergeTask, spec: ClipSpec) -> None:
+    """Write *_credit.txt alongside the extracted clip."""
+    credit_path = f"{os.path.splitext(final_path)[0]}_credit.txt"
+    meta = task.source_metadata
+    title = (meta.raw_title if meta and meta.raw_title else task.title) or "未知标题"
+    uploader = (meta.uploader if meta and meta.uploader else "未知 UP 主")
+    bvid = meta.bvid if meta and meta.bvid else (f"av{meta.aid}" if meta and meta.aid else "未知")
+
+    lines = [
+        f"原标题：{title}",
+        f"作者 / UP 主：{uploader}",
+        f"稿件编号：{bvid}",
+        f"截取区间：{format_time_ms(spec.start_sec)} - {format_time_ms(spec.end_sec)}",
+        f"输出文件：{os.path.basename(final_path)}",
+        "",
+        "版权声明：本片段由用户本地合法缓存提取生成，仅供个人学习、备份或合法授权/合理使用，"
+        "严禁侵权传播或未经授权搬运，版权归原作者所有。",
+    ]
+    with open(credit_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def _extract_clip(
+    *,
+    ffmpeg_exe: str,
+    task: MergeTask,
+    spec: ClipSpec,
+    output_path: str,
+    output_ext: str,
+    streams: List[StreamFileInfo],
+    audio_reencoded: bool,
+    process_key: str,
+    manager: "ConversionManager",
+    is_canceled_fn: Callable[[], bool],
+    register_temp_fn: Callable[[str], None],
+    on_progress: Optional[Callable[[float, str], None]] = None,
+) -> tuple[int, str]:
+    """Execute FFmpeg clip extraction for Video-Only, Audio-Only, or Both modes."""
+    clip_duration = max(0.001, spec.end_sec - spec.start_sec)
+    ss_str = f"{spec.start_sec:.3f}"
+    t_str = f"{clip_duration:.3f}"
+
+    metadata_args = _build_metadata_args(task, spec, output_ext)
+
+    fade_filter_args: List[str] = []
+    if audio_reencoded and spec.fade_enabled and spec.fade_sec > 0:
+        eff_fade = min(spec.fade_sec, clip_duration / 2.0) if clip_duration < 1.0 else min(spec.fade_sec, clip_duration / 2.0)
+        if eff_fade > 0.001:
+            fade_out_start = max(0.0, clip_duration - eff_fade)
+            af_expr = (
+                f"afade=t=in:st=0:d={eff_fade:.3f},"
+                f"afade=t=out:st={fade_out_start:.3f}:d={eff_fade:.3f}"
+            )
+            fade_filter_args = ["-af", af_expr]
+
+    def build_cmd(inputs: List[str], use_subfile: bool) -> List[str]:
+        cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error"]
+        for inp in inputs:
+            cmd.extend(["-ss", ss_str])
+            if use_subfile:
+                cmd.extend(["-f", "mp4"])
+            cmd.extend(["-i", inp])
+
+        cmd.extend(["-t", t_str])
+
+        if spec.mode == ClipMode.VIDEO_ONLY:
+            cmd.extend(["-map", "0:v:0", "-an"])
+            if spec.precision == ClipPrecision.FRAME_ACCURATE:
+                cmd.extend(["-c:v", "libx264", "-crf", "18", "-preset", "veryfast"])
+            else:
+                cmd.extend(["-c:v", "copy"])
+        elif spec.mode == ClipMode.AUDIO_ONLY:
+            cmd.extend(["-map", "0:a:0", "-vn"])
+            if spec.audio_format == AudioExportFormat.MP3:
+                cmd.extend(["-c:a", "libmp3lame", "-q:a", "2"])
+                cmd.extend(fade_filter_args)
+            elif spec.audio_format == AudioExportFormat.WAV:
+                cmd.extend(["-c:a", "pcm_s16le"])
+                cmd.extend(fade_filter_args)
+            else:
+                cmd.extend(["-c:a", "copy"])
+        else:
+            cmd.extend(["-map", "0:v:0", "-map", "1:a:0"])
+            if spec.precision == ClipPrecision.FRAME_ACCURATE:
+                cmd.extend([
+                    "-c:v", "libx264", "-crf", "18", "-preset", "veryfast",
+                    "-c:a", "aac", "-b:a", "192k",
+                ])
+                cmd.extend(fade_filter_args)
+            else:
+                cmd.extend(["-c:v", "copy"])
+                if audio_reencoded:
+                    cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+                    cmd.extend(fade_filter_args)
+                else:
+                    cmd.extend(["-c:a", "copy"])
+
+        cmd.extend(metadata_args)
+        if output_ext.lower() in (".mp4", ".m4a"):
+            cmd.extend(["-movflags", "+faststart"])
+
+        cmd.extend(["-progress", "pipe:1", "-nostats", output_path])
+        return cmd
+
+    return _execute_ffmpeg_with_fallback(
+        ffmpeg_exe=ffmpeg_exe,
+        streams=streams,
+        build_cmd=build_cmd,
+        output_path=output_path,
+        duration_sec=clip_duration,
+        process_key=process_key,
+        manager=manager,
+        is_canceled_fn=is_canceled_fn,
+        register_temp_fn=register_temp_fn,
+        on_progress=on_progress,
+        start_message="正在提取片段...",
+        progress_prefix="提取中",
+    )
 
 
 class MergeWorker(QRunnable):
@@ -508,6 +779,146 @@ class PreviewWorker(QRunnable):
                     self._emit_ready(task_id, terminal[0], terminal[1])
 
 
+class ClipWorker(QRunnable):
+    """QRunnable that extracts a time-range clip in Video-Only, Audio-Only, or Both mode."""
+
+    def __init__(
+        self,
+        job_id: str,
+        task: MergeTask,
+        spec: ClipSpec,
+        manager: "ConversionManager",
+    ) -> None:
+        super().__init__()
+        self.setAutoDelete(True)
+        self.job_id = job_id
+        self.task = task
+        self.spec = spec
+        self.manager = manager
+        self.signals = WorkerSignals()
+        self._cancel_event = threading.Event()
+        self._local_temp_files: List[str] = []
+        self._temp_output_path: Optional[str] = None
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def is_canceled(self) -> bool:
+        return self._cancel_event.is_set() or self.manager.is_shutting_down()
+
+    def _register_temp(self, path: str) -> None:
+        self._local_temp_files.append(path)
+        self.manager.register_temp_file(path)
+
+    def _cleanup_local_temps(self) -> None:
+        for path in self._local_temp_files:
+            self.manager.remove_temp_file(path)
+        self._local_temp_files.clear()
+
+    def _remove_temp_output(self) -> None:
+        path = self._temp_output_path
+        self._temp_output_path = None
+        if path:
+            self.manager.remove_temp_file(path)
+
+    def _emit_terminal(self, terminal: tuple[str, tuple]) -> None:
+        kind, args = terminal
+        if kind == "canceled":
+            self.signals.canceled.emit(self.job_id)
+        elif kind == "finished":
+            self.signals.finished.emit(*args)
+
+    def run(self) -> None:
+        job_id = self.job_id
+        terminal: tuple[str, tuple] = ("finished", (job_id, False, "失败：未知错误", ""))
+
+        try:
+            if self.is_canceled():
+                terminal = ("canceled", ())
+                return
+            self.signals.started.emit(job_id)
+
+            ffmpeg_exe = get_ffmpeg_exe()
+            streams, target_dir, output_ext, audio_reencoded, notice = _resolve_clip_plan(
+                self.task, self.spec, ffmpeg_exe
+            )
+            if not target_dir:
+                terminal = ("finished", (job_id, False, "失败：未指定有效输出目录", ""))
+                return
+
+            os.makedirs(target_dir, exist_ok=True)
+            tmp_output = os.path.join(
+                target_dir, f".bili_{uuid.uuid4().hex}.part{output_ext}"
+            )
+            self._temp_output_path = tmp_output
+            self._register_temp(tmp_output)
+
+            rc, err = _extract_clip(
+                ffmpeg_exe=ffmpeg_exe,
+                task=self.task,
+                spec=self.spec,
+                output_path=tmp_output,
+                output_ext=output_ext,
+                streams=streams,
+                audio_reencoded=audio_reencoded,
+                process_key=f"clip_{job_id}",
+                manager=self.manager,
+                is_canceled_fn=self.is_canceled,
+                register_temp_fn=self._register_temp,
+                on_progress=lambda pct, msg: self.signals.progress.emit(job_id, pct, msg),
+            )
+
+            if self.is_canceled():
+                terminal = ("canceled", ())
+                return
+
+            if rc == 0 and _is_nonempty_file(tmp_output):
+                start_tag = format_time_filename(self.spec.start_sec)
+                end_tag = format_time_filename(self.spec.end_sec)
+                stem = f"{self.task.title or 'bilibili_video'}_{start_tag}-{end_tag}"
+                final_path = reserve_unique_output_path(target_dir, stem, output_ext)
+                try:
+                    os.replace(tmp_output, final_path)
+                except Exception as exc:
+                    remove_file(final_path)
+                    terminal = (
+                        "finished",
+                        (job_id, False, f"失败：无法写入输出文件：{str(exc)[:80]}", ""),
+                    )
+                    return
+
+                self._temp_output_path = None
+                self.manager.remove_temp_file(tmp_output)
+
+                if self.spec.write_credit_file:
+                    try:
+                        _write_credit_sidecar(final_path, self.task, self.spec)
+                    except OSError:
+                        pass
+
+                self.signals.progress.emit(job_id, 100.0, "提取完成")
+                done_msg = f"提取完成（{notice}）" if notice else "提取完成"
+                terminal = ("finished", (job_id, True, done_msg, final_path))
+            else:
+                terminal = (
+                    "finished",
+                    (job_id, False, f"失败：{_short_error(err, rc)}", ""),
+                )
+
+        except InterruptedError:
+            terminal = ("canceled", ())
+        except Exception as exc:
+            terminal = ("finished", (job_id, False, f"失败：{str(exc)[:100]}", ""))
+        finally:
+            try:
+                self._remove_temp_output()
+                self._cleanup_local_temps()
+            finally:
+                if hasattr(self.manager, "unregister_clip_worker"):
+                    self.manager.unregister_clip_worker(job_id, self)
+                self._emit_terminal(terminal)
+
+
 class ConversionManager(QObject):
     """Manages QThreadPool (max 2 concurrent tasks), active Popen handles, and temp files."""
 
@@ -516,6 +927,10 @@ class ConversionManager(QObject):
     task_finished = Signal(str, bool, str, str)
     task_canceled = Signal(str)
     preview_ready = Signal(str, bool, str)
+    clip_started = Signal(str)
+    clip_progress = Signal(str, float, str)
+    clip_finished = Signal(str, bool, str, str)
+    clip_canceled = Signal(str)
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
@@ -523,12 +938,15 @@ class ConversionManager(QObject):
         self.thread_pool.setMaxThreadCount(2)
         self.preview_pool = QThreadPool(self)
         self.preview_pool.setMaxThreadCount(2)
+        self.clip_pool = QThreadPool(self)
+        self.clip_pool.setMaxThreadCount(2)
 
         self._lock = threading.Lock()
         self._workers: Dict[str, MergeWorker] = {}
         self._pending: deque[str] = deque()
         self._running: set[str] = set()
         self._preview_workers: Dict[str, PreviewWorker] = {}
+        self._clip_workers: Dict[str, ClipWorker] = {}
         self._processes: Dict[str, subprocess.Popen] = {}
         self._temp_files: set[str] = set()
         self._shutting_down = False
@@ -664,6 +1082,43 @@ class ConversionManager(QObject):
             if self._preview_workers.get(task_id) is worker:
                 self._preview_workers.pop(task_id, None)
 
+    def start_clip_task(self, task: MergeTask, spec: ClipSpec, job_id: Optional[str] = None) -> Optional[str]:
+        """Start a time-range clip extraction job; returns job_id or None if shutting down."""
+        if self._shutting_down:
+            return None
+        cid = job_id or f"clip_{uuid.uuid4().hex[:12]}"
+        worker = ClipWorker(cid, task, spec, self)
+        worker.signals.started.connect(self.clip_started)
+        worker.signals.progress.connect(self.clip_progress)
+        worker.signals.finished.connect(self.clip_finished)
+        worker.signals.canceled.connect(self.clip_canceled)
+        with self._lock:
+            if self._shutting_down or cid in self._clip_workers:
+                return None
+            self._clip_workers[cid] = worker
+        try:
+            self.clip_pool.start(worker)
+        except Exception:
+            with self._lock:
+                self._clip_workers.pop(cid, None)
+            return None
+        return cid
+
+    def cancel_clip_task(self, job_id: str) -> None:
+        proc_key = f"clip_{job_id}"
+        with self._lock:
+            worker = self._clip_workers.get(job_id)
+            proc = self._processes.get(proc_key)
+        if worker:
+            worker.cancel()
+        if proc:
+            self.terminate_process(proc)
+
+    def unregister_clip_worker(self, job_id: str, worker: ClipWorker) -> None:
+        with self._lock:
+            if self._clip_workers.get(job_id) is worker:
+                self._clip_workers.pop(job_id, None)
+
     @staticmethod
     def cleanup_preview_dir() -> None:
         """Delete this process's temporary preview directory on shutdown."""
@@ -689,7 +1144,12 @@ class ConversionManager(QObject):
 
     def has_active_tasks(self) -> bool:
         with self._lock:
-            return bool(self._workers or self._preview_workers or self._processes)
+            return bool(
+                self._workers
+                or self._preview_workers
+                or self._clip_workers
+                or self._processes
+            )
 
     def shutdown(self) -> None:
         """Cancel all workers, kill all ffmpeg subprocesses, and delete all temp files."""
@@ -697,6 +1157,7 @@ class ConversionManager(QObject):
             self._shutting_down = True
             workers = list(self._workers.values())
             preview_workers = list(self._preview_workers.values())
+            clip_workers = list(self._clip_workers.values())
             procs = list(self._processes.values())
             temps = list(self._temp_files)
             self._pending.clear()
@@ -705,6 +1166,8 @@ class ConversionManager(QObject):
             w.cancel()
         for w in preview_workers:
             w.cancel()
+        for w in clip_workers:
+            w.cancel()
         for p in procs:
             self.terminate_process(p)
 
@@ -712,8 +1175,10 @@ class ConversionManager(QObject):
         # cancel events / terminated ffmpeg processes and clean up in finally.
         self.thread_pool.clear()
         self.preview_pool.clear()
+        self.clip_pool.clear()
         self.thread_pool.waitForDone(10000)
         self.preview_pool.waitForDone(10000)
+        self.clip_pool.waitForDone(10000)
 
         # Re-snapshot so temp files registered while the pools were draining are
         # also removed.
@@ -727,5 +1192,6 @@ class ConversionManager(QObject):
             self._workers.clear()
             self._running.clear()
             self._preview_workers.clear()
+            self._clip_workers.clear()
 
         self.cleanup_preview_dir()

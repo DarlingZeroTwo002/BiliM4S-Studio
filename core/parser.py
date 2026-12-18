@@ -14,6 +14,7 @@ from core.utils import (
     CREATE_NO_WINDOW,
     build_subfile_url,
     get_ffmpeg_exe,
+    normalize_codec_name,
     sanitize_filename,
     terminate_process,
 )
@@ -54,6 +55,16 @@ class StreamFileInfo:
     stream_desc: str = ""
     duration_sec: Optional[float] = None
     error: str = ""
+    codec_name: str = ""
+
+
+@dataclass
+class SourceMetadata:
+    raw_title: str = ""
+    uploader: str = ""
+    bvid: str = ""
+    aid: str = ""
+    part: str = ""
 
 
 @dataclass
@@ -73,6 +84,7 @@ class MergeTask:
     progress: float = 0.0
     video_codec_info: str = ""
     audio_codec_info: str = ""
+    source_metadata: Optional[SourceMetadata] = None
 
 
 class ScanCanceled(Exception):
@@ -271,6 +283,7 @@ def probe_m4s_stream(
             media_type="video",
             stream_desc=desc,
             duration_sec=duration_sec,
+            codec_name=normalize_codec_name(desc),
         )
     if has_audio and not has_video:
         desc = has_audio.group(1).split(",")[0].strip()
@@ -281,6 +294,7 @@ def probe_m4s_stream(
             media_type="audio",
             stream_desc=desc,
             duration_sec=duration_sec,
+            codec_name=normalize_codec_name(desc),
         )
 
     return StreamFileInfo(
@@ -330,6 +344,70 @@ def extract_title_from_dir(directory: str, fallback_prefix: str) -> str:
         raw_title = fallback_prefix.rstrip("-") or "bilibili_video"
 
     return sanitize_filename(raw_title)
+
+
+def extract_source_metadata_from_dir(directory: str) -> Optional[SourceMetadata]:
+    """Read raw title, uploader/author, BV id, and part from videoInfo.json / .videoInfo."""
+    for fname in ("videoInfo.json", ".videoInfo"):
+        info_path = os.path.join(directory, fname)
+        if not os.path.isfile(info_path):
+            continue
+        try:
+            with open(info_path, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                continue
+
+            parts: List[str] = []
+            for key in ("groupTitle", "title", "part"):
+                val = data.get(key)
+                if isinstance(val, str):
+                    val = val.strip()
+                    if val and not any(val == p for p in parts):
+                        parts.append(val)
+            raw_title = " - ".join(parts)
+
+            uploader = ""
+            for key in ("uname", "upName", "author", "ownerName", "upperName"):
+                val = data.get(key)
+                if isinstance(val, str) and val.strip():
+                    uploader = val.strip()
+                    break
+            if not uploader:
+                for nested_key in ("owner", "up", "upper"):
+                    nested = data.get(nested_key)
+                    if isinstance(nested, dict):
+                        val = nested.get("name") or nested.get("uname")
+                        if isinstance(val, str) and val.strip():
+                            uploader = val.strip()
+                            break
+
+            bvid = ""
+            for key in ("bvid", "bvId", "bv_id"):
+                val = data.get(key)
+                if isinstance(val, str) and val.strip():
+                    bvid = val.strip()
+                    break
+
+            aid = ""
+            for key in ("aid", "avid", "avId"):
+                val = data.get(key)
+                if val not in (None, ""):
+                    aid = str(val).strip()
+                    break
+
+            part_val = data.get("part") if isinstance(data.get("part"), str) else ""
+            if raw_title or uploader or bvid or aid:
+                return SourceMetadata(
+                    raw_title=raw_title,
+                    uploader=uploader,
+                    bvid=bvid,
+                    aid=aid,
+                    part=part_val.strip(),
+                )
+        except Exception:
+            continue
+    return None
 
 
 def find_cover_in_dir(directory: str) -> Optional[str]:
@@ -390,6 +468,7 @@ def _make_task(
     duration_sec: Optional[float] = None,
     video_codec_info: str = "",
     audio_codec_info: str = "",
+    source_metadata: Optional[SourceMetadata] = None,
 ) -> MergeTask:
     return MergeTask(
         task_id=task_id,
@@ -405,6 +484,7 @@ def _make_task(
         status_message=message,
         video_codec_info=video_codec_info,
         audio_codec_info=audio_codec_info,
+        source_metadata=source_metadata,
     )
 
 
@@ -419,6 +499,7 @@ def _build_task_for_group(
     ffmpeg_exe: Optional[str],
     ffmpeg_error: str,
     context: ScanContext,
+    source_metadata: Optional[SourceMetadata] = None,
 ) -> MergeTask:
     group_key = f"{directory}::{prefix}"
 
@@ -432,6 +513,7 @@ def _build_task_for_group(
             cover_path=cover_path,
             status=status,
             message=message,
+            source_metadata=source_metadata,
             **kwargs,
         )
 
@@ -578,6 +660,7 @@ def parse_input_paths(
         try:
             title = extract_title_from_dir(directory, prefix)
             cover_path = find_cover_in_dir(directory)
+            source_metadata = extract_source_metadata_from_dir(directory)
             task = _build_task_for_group(
                 task_id=task_id,
                 prefix=prefix,
@@ -588,6 +671,7 @@ def parse_input_paths(
                 ffmpeg_exe=ffmpeg_exe,
                 ffmpeg_error=ffmpeg_error,
                 context=ctx,
+                source_metadata=source_metadata,
             )
         except ScanCanceled:
             raise

@@ -1,6 +1,6 @@
 from typing import Optional
 
-from PySide6.QtCore import QEvent, QTimer, Qt, QUrl
+from PySide6.QtCore import QEvent, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QCloseEvent, QCursor, QKeyEvent
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.utils import format_duration
+from core.utils import format_duration, format_time_ms
 
 _PLAYER_QSS = """
 QDialog#PlayerDialog {
@@ -77,6 +77,33 @@ QLabel#TimeLabel {
     font-size: 12px;
 }
 
+QLabel#RangeLabel {
+    color: #38BDF8;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+QPushButton#ApplyRangeBtn {
+    background-color: rgba(56, 189, 248, 0.18);
+    color: #38BDF8;
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    border-radius: 8px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QPushButton#ApplyRangeBtn:hover {
+    background-color: rgba(56, 189, 248, 0.32);
+    color: #FFFFFF;
+}
+
+QPushButton#ApplyRangeBtn:disabled {
+    background-color: rgba(30, 41, 59, 0.5);
+    color: #64748B;
+    border-color: rgba(148, 163, 184, 0.15);
+}
+
 QSlider::groove:horizontal {
     height: 6px;
     background: rgba(15, 23, 42, 0.9);
@@ -133,7 +160,15 @@ QComboBox#SpeedCombo QAbstractItemView {
 class PlayerDialog(QDialog):
     """Built-in dark glassmorphic video player popup powered by QMediaPlayer."""
 
-    def __init__(self, title: str, media_path: str, parent: Optional[QWidget] = None) -> None:
+    range_selected = Signal(str, float, float)  # task_id, start_sec, end_sec
+
+    def __init__(
+        self,
+        title: str,
+        media_path: str,
+        parent: Optional[QWidget] = None,
+        task_id: str = "",
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("PlayerDialog")
         self.setWindowTitle(f"预览播放 - {title}")
@@ -141,11 +176,14 @@ class PlayerDialog(QDialog):
         self.setMinimumSize(640, 440)
         self.setAttribute(Qt.WA_DeleteOnClose, True)
 
+        self._task_id = task_id
         self._media_path = media_path
         self._duration_ms = 0
         self._is_seeking = False
         self._error_shown = False
         self._closing = False
+        self._mark_in_sec: Optional[float] = None
+        self._mark_out_sec: Optional[float] = None
 
         self._idle_timer = QTimer(self)
         self._idle_timer.setSingleShot(True)
@@ -213,7 +251,37 @@ class PlayerDialog(QDialog):
 
         progress_row.addWidget(self.seek_slider, stretch=1)
         progress_row.addWidget(self.time_label)
+
+        self.mark_in_btn = QPushButton("[ 设起点 (I)", self)
+        self.mark_in_btn.setObjectName("IconBtn")
+        self.mark_in_btn.setCursor(Qt.PointingHandCursor)
+        self.mark_in_btn.setToolTip("将当前播放位置设为片段起点（快捷键 I）")
+        self.mark_in_btn.clicked.connect(self._mark_in)
+        progress_row.addWidget(self.mark_in_btn)
+
+        self.mark_out_btn = QPushButton("] 设终点 (O)", self)
+        self.mark_out_btn.setObjectName("IconBtn")
+        self.mark_out_btn.setCursor(Qt.PointingHandCursor)
+        self.mark_out_btn.setToolTip("将当前播放位置设为片段终点（快捷键 O）")
+        self.mark_out_btn.clicked.connect(self._mark_out)
+        progress_row.addWidget(self.mark_out_btn)
+
         bar_layout.addLayout(progress_row)
+
+        # Selection status + apply row
+        range_row = QHBoxLayout()
+        range_row.setSpacing(10)
+        self.range_label = QLabel("选区: 未设定（按 I 设起点，O 设终点）", self)
+        self.range_label.setObjectName("RangeLabel")
+        range_row.addWidget(self.range_label, stretch=1)
+
+        self.apply_range_btn = QPushButton("回填至提取面板", self)
+        self.apply_range_btn.setObjectName("ApplyRangeBtn")
+        self.apply_range_btn.setCursor(Qt.PointingHandCursor)
+        self.apply_range_btn.setEnabled(False)
+        self.apply_range_btn.clicked.connect(self._apply_range_to_panel)
+        range_row.addWidget(self.apply_range_btn)
+        bar_layout.addLayout(range_row)
 
         # Buttons row
         btn_row = QHBoxLayout()
@@ -379,9 +447,50 @@ class PlayerDialog(QDialog):
             return True
         return super().eventFilter(watched, event)
 
+    def _mark_in(self) -> None:
+        self._mark_in_sec = max(0.0, self.player.position() / 1000.0)
+        self._refresh_range_display()
+
+    def _mark_out(self) -> None:
+        pos_sec = max(0.0, self.player.position() / 1000.0)
+        if self._duration_ms > 0:
+            pos_sec = min(pos_sec, self._duration_ms / 1000.0)
+        self._mark_out_sec = pos_sec
+        self._refresh_range_display()
+
+    def _refresh_range_display(self) -> None:
+        in_str = format_time_ms(self._mark_in_sec) if self._mark_in_sec is not None else "--:--:--.---"
+        out_str = format_time_ms(self._mark_out_sec) if self._mark_out_sec is not None else "--:--:--.---"
+        valid = (
+            self._mark_in_sec is not None
+            and self._mark_out_sec is not None
+            and self._mark_out_sec > self._mark_in_sec
+        )
+        if self._mark_in_sec is not None and self._mark_out_sec is not None and not valid:
+            self.range_label.setText(f"选区: {in_str} ~ {out_str}（终点需大于起点）")
+        else:
+            self.range_label.setText(f"选区: {in_str} ~ {out_str}")
+        self.apply_range_btn.setEnabled(valid)
+
+    def _apply_range_to_panel(self) -> None:
+        if (
+            self._mark_in_sec is not None
+            and self._mark_out_sec is not None
+            and self._mark_out_sec > self._mark_in_sec
+        ):
+            self.range_selected.emit(self._task_id, self._mark_in_sec, self._mark_out_sec)
+            self.apply_range_btn.setText("已回填 ✓")
+            QTimer.singleShot(1200, lambda: self.apply_range_btn.setText("回填至提取面板") if not self._closing else None)
+
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key_Space:
             self._toggle_play_pause()
+            return
+        if event.key() == Qt.Key_I:
+            self._mark_in()
+            return
+        if event.key() == Qt.Key_O:
+            self._mark_out()
             return
         if event.key() == Qt.Key_Escape and self.isFullScreen():
             self._toggle_fullscreen()

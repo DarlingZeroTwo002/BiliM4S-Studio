@@ -1,10 +1,11 @@
+import math
 import os
 import re
 import shutil
 import subprocess
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 # Windows reserved device names (case-insensitive)
 _WINDOWS_RESERVED_NAMES = {
@@ -59,6 +60,16 @@ def get_default_output_dir() -> str:
         desktop = str(Path.home() / "Desktop")
 
     return os.path.join(desktop, "BiliOutput")
+
+
+def get_default_video_output_dir() -> str:
+    """Return the default video clip output directory: <Desktop>/BiliOutput/Video."""
+    return os.path.join(get_default_output_dir(), "Video")
+
+
+def get_default_audio_output_dir() -> str:
+    """Return the default audio clip output directory: <Desktop>/BiliOutput/Audio."""
+    return os.path.join(get_default_output_dir(), "Audio")
 
 
 def sanitize_filename(name: str, max_length: int = 120, fallback: str = "bilibili_video") -> str:
@@ -198,3 +209,135 @@ def format_size(num_bytes: int) -> str:
             return f"{num_bytes_f:.1f} {unit}"
         num_bytes = num_bytes_f  # type: ignore[assignment]
     return f"{num_bytes:.1f} GB"
+
+
+_AUDIO_CODEC_EXT_MAP = {
+    "aac": ".m4a",
+    "mp4a": ".m4a",
+    "alac": ".m4a",
+    "flac": ".flac",
+    "opus": ".opus",
+    "mp3": ".mp3",
+    "mp2": ".mp2",
+    "eac3": ".eac3",
+    "ec3": ".eac3",
+    "ac3": ".ac3",
+    "vorbis": ".ogg",
+    "dts": ".dts",
+}
+
+_MP4_COMPATIBLE_AUDIO_CODECS = {
+    "aac",
+    "mp4a",
+    "alac",
+    "mp3",
+    "ac3",
+    "eac3",
+    "ec3",
+    "mp2",
+}
+
+
+def normalize_codec_name(codec_name: Optional[str]) -> str:
+    """Extract normalized lowercase codec identifier from an ffmpeg stream description."""
+    if not codec_name:
+        return ""
+    token = codec_name.strip().split()[0]
+    token = token.split("(")[0].split(",")[0].strip().lower()
+    return token
+
+
+def get_audio_copy_extension(codec_name: Optional[str]) -> str:
+    """Map real ffmpeg audio codec_name to its appropriate container extension."""
+    norm = normalize_codec_name(codec_name)
+    return _AUDIO_CODEC_EXT_MAP.get(norm, ".mka")
+
+
+def is_mp4_compatible_audio_codec(codec_name: Optional[str]) -> bool:
+    """Return True if the audio codec is broadly compatible with standard MP4 players."""
+    norm = normalize_codec_name(codec_name)
+    return norm in _MP4_COMPATIBLE_AUDIO_CODECS
+
+
+def format_time_ms(seconds: Optional[float]) -> str:
+    """Format seconds as HH:MM:SS.mmm."""
+    if seconds is None or seconds < 0 or not math.isfinite(seconds):
+        return "00:00:00.000"
+    total_ms = int(round(seconds * 1000.0))
+    hours, rem_ms = divmod(total_ms, 3600_000)
+    minutes, rem_ms = divmod(rem_ms, 60_000)
+    secs, ms = divmod(rem_ms, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}.{ms:03d}"
+
+
+def format_time_filename(seconds: float) -> str:
+    """Format seconds as Windows-filename-safe HH.MM.SS.mmm."""
+    return format_time_ms(seconds).replace(":", ".")
+
+
+def parse_time_str(text: str) -> float:
+    """
+    Parse HH:MM:SS.mmm (or MM:SS.mmm / SS.mmm) into non-negative float seconds.
+    Raises ValueError on malformed or out-of-range inputs.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        raise ValueError("时间不能为空")
+    if raw.startswith("-"):
+        raise ValueError("时间不能为负数")
+
+    parts = raw.split(":")
+    if len(parts) > 3:
+        raise ValueError(f"无效时间格式：{raw}（应为 HH:MM:SS.mmm）")
+
+    try:
+        if len(parts) == 3:
+            hours = int(parts[0])
+            minutes = int(parts[1])
+            secs = float(parts[2])
+            if hours < 0 or minutes < 0 or minutes >= 60 or secs < 0 or secs >= 60:
+                raise ValueError(f"时间超出有效范围：{raw}")
+            value = hours * 3600.0 + minutes * 60.0 + secs
+        elif len(parts) == 2:
+            minutes = int(parts[0])
+            secs = float(parts[1])
+            if minutes < 0 or secs < 0 or secs >= 60:
+                raise ValueError(f"时间超出有效范围：{raw}")
+            value = minutes * 60.0 + secs
+        else:
+            value = float(parts[0])
+    except ValueError as exc:
+        if "时间" in str(exc):
+            raise
+        raise ValueError(f"无效时间格式：{raw}（应为 HH:MM:SS.mmm）") from exc
+
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"无效时间数值：{raw}")
+    return value
+
+
+def validate_time_range(
+    start_sec: float,
+    end_sec: float,
+    total_duration: Optional[float],
+) -> Tuple[float, float, float]:
+    """
+    Strictly validate 0 <= start < end <= duration.
+    Returns (start_sec, end_sec, clip_duration_sec).
+    """
+    if not math.isfinite(start_sec) or not math.isfinite(end_sec):
+        raise ValueError("起点或终点时间无效")
+    if start_sec < 0:
+        raise ValueError("起点时间不能小于 0")
+    if end_sec <= start_sec:
+        raise ValueError("终点时间必须严格大于起点时间")
+    if total_duration is not None and total_duration > 0:
+        # Allow tiny 1ms rounding tolerance from HH:MM:SS.mmm display formatting
+        if end_sec > total_duration + 0.001:
+            raise ValueError(
+                f"终点时间（{format_time_ms(end_sec)}）超过视频总时长（{format_time_ms(total_duration)}）"
+            )
+        end_sec = min(end_sec, total_duration)
+        if end_sec <= start_sec:
+            raise ValueError("终点时间必须严格大于起点时间")
+    return start_sec, end_sec, end_sec - start_sec
